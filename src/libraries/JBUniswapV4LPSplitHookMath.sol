@@ -97,7 +97,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (int24 tickLower, int24 tickUpper)
     {
@@ -213,7 +213,7 @@ library JBUniswapV4LPSplitHookMath {
         uint256 amount0,
         uint256 amount1
     )
-        public
+        internal
         view
         returns (uint128 liquidity)
     {
@@ -266,7 +266,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (uint160 sqrtPriceX96)
     {
@@ -321,7 +321,7 @@ library JBUniswapV4LPSplitHookMath {
         uint256 projectId,
         address controller
     )
-        public
+        internal
         view
         returns (address highestToken)
     {
@@ -410,7 +410,8 @@ library JBUniswapV4LPSplitHookMath {
                     // ethValue (18-decimal) = balance * 10^18 / pricePerUnit.
                     // Bounded by the project's own terminal and context lists; view reads only.
                     // forge-lint: disable-start(calls-loop)
-                    try IJBController(controller).PRICES().pricePerUnitOf({
+                    try IJBController(controller).PRICES()
+                        .pricePerUnitOf({
                         projectId: projectId,
                         pricingCurrency: context.currency,
                         unitCurrency: ethCurrency,
@@ -471,7 +472,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (uint256 terminalTokensPerProjectToken)
     {
@@ -549,7 +550,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (uint160 sqrtPriceX96)
     {
@@ -586,7 +587,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (uint256 projectTokensPerTerminalToken)
     {
@@ -631,7 +632,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (uint160 sqrtPriceX96)
     {
@@ -691,7 +692,7 @@ library JBUniswapV4LPSplitHookMath {
         address controller,
         JBRuleset memory ruleset
     )
-        public
+        internal
         view
         returns (uint256 projectTokenOutAmount)
     {
@@ -713,7 +714,8 @@ library JBUniswapV4LPSplitHookMath {
         // forge-lint: disable-start(calls-loop)
         uint256 weightRatio = context.currency == baseCurrency
             ? 10 ** context.decimals
-            : IJBController(controller).PRICES().pricePerUnitOf({
+            : IJBController(controller).PRICES()
+                .pricePerUnitOf({
                 projectId: projectId,
                 pricingCurrency: context.currency,
                 unitCurrency: baseCurrency,
