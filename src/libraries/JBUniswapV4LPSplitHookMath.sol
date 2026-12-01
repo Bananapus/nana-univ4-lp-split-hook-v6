@@ -313,9 +313,9 @@ library JBUniswapV4LPSplitHookMath {
 
     /// @notice Values a terminal balance for the pairing comparison.
     /// @dev Native balances are already 18-decimal ETH. Other balances are priced through the project's feeds when
-    /// one exists (project or default); "no feed" is a return value of the prices contract, while a feed that reverts
-    /// propagates so the gas a caller picks cannot decide which token wins. Unpriced balances are returned normalized
-    /// to 18 decimals so callers can compare them among themselves.
+    /// one exists (project or default, direct or inverse); "no feed" is a return value of the prices contract, while a
+    /// feed that reverts propagates so the gas a caller picks cannot decide which token wins. Unpriced balances are
+    /// returned normalized to 18 decimals so callers can compare them among themselves.
     /// @param controller The project's controller.
     /// @param projectId The project ID.
     /// @param context The accounting context of the balance.
@@ -339,7 +339,12 @@ library JBUniswapV4LPSplitHookMath {
         bool priced = prices.priceFeedCountFor({
                     projectId: projectId, pricingCurrency: context.currency, unitCurrency: ethCurrency
                 }) != 0
+            || prices.priceFeedCountFor({
+                    projectId: projectId, pricingCurrency: ethCurrency, unitCurrency: context.currency
+                }) != 0
             || prices.priceFeedCountFor({projectId: 0, pricingCurrency: context.currency, unitCurrency: ethCurrency})
+                != 0
+            || prices.priceFeedCountFor({projectId: 0, pricingCurrency: ethCurrency, unitCurrency: context.currency})
                 != 0;
         if (!priced) return (0, mulDiv({x: balance, y: 10 ** 18, denominator: 10 ** context.decimals}));
 
