@@ -686,16 +686,20 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
 
     /// @notice Called by the Juicebox controller when reserved tokens are distributed to this hook's split, or by one
     /// of the project's terminals when a payout is sent to it. The hook FIRST durably accepts and accounts for the
-    /// allocation, then best-effort attempts pool deployment or liquidity addition if enough gas remains. A failed
-    /// attempt cannot touch the accepted inventory: it stays in the ledgers, retryable through the permissionless
-    /// `deployPool`/`addLiquidity` entry points. The hook never burns what it is sent.
+    /// allocation, then best-effort attempts pool deployment or liquidity addition. A typed automation failure (such
+    /// as an unready TWAP or empty corridor) cannot touch the accepted inventory: it stays in the ledgers, retryable
+    /// through the permissionless `deployPool`/`addLiquidity` entry points. Empty reverts (such as out-of-gas)
+    /// propagate so a caller cannot starve automation to skip it. The hook never burns what it is sent.
     /// @dev Reserved tokens (groupId == 1) come from the project's controller as the project's ERC-20, or as credits
     /// while the project has no ERC-20, and feed the ask. A payout (groupId == `uint256(uint160(token))`) comes from a
     /// terminal of the project in the deployed pool's terminal token, and feeds the bid. The order matters: validate
     /// the caller and context, account the tokens, THEN try to put them to work. Every check that can revert runs
     /// before the ledger write; a revert makes Core return the allocation to the project. Once intake has accounted
-    /// the allocation, nothing in this frame reverts: automation runs behind a gas-bounded self-call whose failure is
-    /// reported through `LiquidityAutomationFailed` (selector only, revert data is never copied unbounded).
+    /// the allocation, automation runs behind a self-call whose typed failure is reported through
+    /// `LiquidityAutomationFailed` (selector only, revert data is never copied unbounded), while empty/out-of-gas
+    /// reverts propagate. Note that without a fixed gas cap, automation forwards all gas EIP-150 allows (63/64);
+    /// callers of multi-split payouts should supply enough gas for the full loop (Core holds any sibling split that
+    /// runs short).
     /// @param context The split hook context Core built for the distribution or payout.
     function processSplitWith(JBSplitHookContext calldata context) external payable nonReentrant {
         // The split must name this hook, so a split routed elsewhere cannot be accounted here.
@@ -766,9 +770,9 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         // a split to {projectId:0, hook:0, beneficiary:0xdead}), not this hook's job.
         _accumulateTokens({projectId: context.projectId, amount: received});
 
-        // Intake is complete: the allocation is durably represented in the ledger. Everything below is best-effort
-        // and must not be able to revert this frame. Below the churn threshold a recycle is not worth the
-        // distributor's gas, so a dust distribution keeps accruing instead.
+        // Intake is complete: the allocation is durably represented in the ledger. Typed automation failures below are
+        // logged without reverting intake; empty/out-of-gas reverts propagate. Below the churn threshold a recycle is
+        // not worth the distributor's gas, so a dust distribution keeps accruing instead.
         if (accumulatedProjectTokens[context.projectId] >= _MIN_ADD_ACCUMULATION) {
             _attemptAutomation(context.projectId);
         }
@@ -912,7 +916,7 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         });
         // forge-lint: disable-end(reentrancy-events)
 
-        // Intake is complete; the attempt below cannot revert this frame.
+        // Intake is complete; typed automation failures are logged while empty/out-of-gas reverts propagate.
         _attemptAutomation(context.projectId);
     }
 
@@ -1018,24 +1022,25 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     }
 
     /// @notice Best-effort attempt to convert a project's freshly accepted inventory into liquidity inline: deploy
-    /// the pool if none exists yet, otherwise grow the deployed pool's position. Never reverts — the attempt runs
-    /// behind a gas-bounded external self-call so any failure rolls back the attempt's state while the caller's
-    /// accepted inventory remains intact and retryable through the permissionless `deployPool`/`addLiquidity`.
+    /// the pool if none exists yet, otherwise grow the deployed pool's position.
+    /// @dev Runs behind an external self-call rollback boundary forwarding all gas EIP-150 allows (no hardcoded gas
+    /// budget constant). Typed reverts (at least a 4-byte error selector, such as TWAP unavailable or empty corridor)
+    /// roll back only the attempt and emit `LiquidityAutomationFailed`, keeping accepted inventory intact for
+    /// permissionless `deployPool`/`addLiquidity`. Empty reverts (including out-of-gas) propagate and revert the frame
+    /// so a caller cannot starve gas to skip automation. Because there is no fixed gas cap, an attempt may consume up
+    /// to 63/64 of remaining gas; callers of multi-split payouts must supply enough gas for sibling splits.
     /// @param projectId The ID of the project to attempt automation for.
     function _attemptAutomation(uint256 projectId) internal {
         // Post-deployment automation needs the recorded pool pairing; without it there is nothing to grow safely.
         if (hasDeployedPool[projectId] && deployedTerminalTokenOf[projectId] == address(0)) return;
 
-        // The external self-call is the rollback boundary: a revert inside the attempt rolls back the attempt's
-        // state changes while this frame's accepted inventory stays intact. Only the error selector is captured, so
-        // a revert-data bomb downstream cannot blow up this frame's memory. The attempt gets all the gas EIP-150
-        // allows: there is no budget constant to go stale at the next repricing, and if the attempt starves the
-        // whole payout reverts rather than silently skipping it.
-        (bool success, bytes4 reasonSelector) =
-            _boundedSelfCall({data: abi.encodeCall(this.executeAutomationFor, (projectId)), gasLimit: gasleft()});
+        // The external self-call is the rollback boundary: a typed revert inside the attempt rolls back the attempt's
+        // state changes while this frame's accepted inventory stays intact. Only the 4-byte selector is captured so a
+        // revert-data bomb cannot blow up memory, while empty/out-of-gas reverts propagate out of `_boundedSelfCall`.
+        (bool success, bytes4 reasonSelector) = _boundedSelfCall(abi.encodeCall(this.executeAutomationFor, (projectId)));
 
         if (!success) {
-            // Reports the bounded self-call's failure, under `processSplitWith`'s lock.
+            // Reports the self-call's typed failure, under `processSplitWith`'s lock.
             // forge-lint: disable-next-line(reentrancy-events)
             emit LiquidityAutomationFailed({projectId: projectId, reasonSelector: reasonSelector, caller: msg.sender});
         }
@@ -1114,31 +1119,27 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         // forge-lint: disable-end(reentrancy-events)
     }
 
-    /// @notice Call this contract itself with a bounded gas budget, capturing at most the revert selector.
-    /// @dev Mirrors the Router Terminal Gateway's `_boundedCall`: the returndata is never copied beyond four bytes,
-    /// so a revert-data bomb from a downstream dependency cannot force unbounded memory expansion in this frame.
+    /// @notice Call this contract itself forwarding all gas EIP-150 allows, capturing at most a 4-byte revert selector
+    /// and propagating empty/untyped reverts (including out-of-gas).
+    /// @dev Returndata is never copied beyond four bytes, so a revert-data bomb from a downstream dependency cannot
+    /// force unbounded memory expansion in this frame. Reverts with fewer than 4 bytes (including 0-byte out-of-gas
+    /// halts) propagate immediately instead of returning `(false, 0x00000000)`.
     /// @param data The calldata for the self-call.
-    /// @param gasLimit The gas budget to forward (EIP-150 may forward less).
     /// @return success Whether the self-call succeeded.
-    /// @return reasonSelector The first four bytes of the revert data (zero when none was returned).
-    function _boundedSelfCall(
-        bytes memory data,
-        uint256 gasLimit
-    )
-        internal
-        returns (bool success, bytes4 reasonSelector)
-    {
+    /// @return reasonSelector The first four bytes of the revert data when `success` is false.
+    function _boundedSelfCall(bytes memory data) internal returns (bool success, bytes4 reasonSelector) {
         assembly ("memory-safe") {
-            // Call this contract with no value and no returndata copy, so a large revert payload costs nothing here.
-            success := call(gasLimit, address(), 0, add(data, 0x20), mload(data), 0, 0)
-            // On failure, keep only a selector, and only when the revert data is long enough to hold one.
+            // Call this contract with all gas EIP-150 allows and no returndata copy, so a large revert payload cannot
+            // force unbounded memory expansion in this frame.
+            success := call(gas(), address(), 0, add(data, 0x20), mload(data), 0, 0)
+            // On failure, propagate empty or untyped reverts (including out-of-gas) so a starved attempt cannot be
+            // silently skipped as a soft failure. Only typed reverts (at least a 4-byte selector) are caught.
             if iszero(success) {
-                if gt(returndatasize(), 3) {
-                    // Scratch space: zero the word, lay the selector into its top bytes, and read it back.
-                    mstore(0, 0)
-                    returndatacopy(0, 0, 4)
-                    reasonSelector := mload(0)
-                }
+                if lt(returndatasize(), 4) { revert(0, 0) }
+                // Scratch space: zero the word, lay the selector into its top bytes, and read it back.
+                mstore(0, 0)
+                returndatacopy(0, 0, 4)
+                reasonSelector := mload(0)
             }
         }
     }
@@ -2477,6 +2478,11 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         ) {
             tickCumulatives = cumulatives;
         } catch {
+            // Propagate empty reverts (e.g. out-of-gas) so inline automation cannot mask gas starvation as a typed
+            // TWAP-unavailable error.
+            assembly ("memory-safe") {
+                if iszero(returndatasize()) { revert(0, 0) }
+            }
             revert JBUniswapV4LPSplitHook_TwapUnavailable({projectId: projectId, terminalToken: terminalToken});
         }
 
