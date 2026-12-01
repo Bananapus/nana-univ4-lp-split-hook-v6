@@ -98,14 +98,23 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     );
 
     /// @notice Thrown when burning an LP-fee remainder did not remove exactly `count` of the hook's project ERC-20, or
-    /// touched its project credits. Caught by `_routeCollectedFees`, which then keeps the remainder in the ask ledger.
+    /// touched its project credits.
     error JBUniswapV4LPSplitHook_FeeBurnNotExact(uint256 projectId, uint256 count);
+
+    /// @notice Thrown when a held fee-project cut is retried and the fee project still cannot take it.
+    error JBUniswapV4LPSplitHook_HeldFeeCutStillFailing(uint256 projectId, address token, uint256 amount);
 
     /// @notice Thrown when a non-zero fee percent is configured without a fee project to route the fee to.
     error JBUniswapV4LPSplitHook_FeePercentWithoutFeeProject(uint256 feePercent, uint256 feeProjectId);
 
     /// @notice Thrown when the hook's held balance of a token is less than the amount an operation requires.
     error JBUniswapV4LPSplitHook_InsufficientBalance(uint256 available, uint256 required);
+
+    /// @notice Thrown when there is no held project-token burn remainder to retry.
+    error JBUniswapV4LPSplitHook_NoHeldBurnRemainder(uint256 projectId, address token);
+
+    /// @notice Thrown when there is no held fee-project cut to retry.
+    error JBUniswapV4LPSplitHook_NoHeldFeeCut(uint256 projectId, address token);
 
     /// @notice Thrown when the configured fee percent exceeds the maximum the hook allows.
     error JBUniswapV4LPSplitHook_InvalidFeePercent(uint256 feePercent, uint256 maxFeePercent);
@@ -174,7 +183,7 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     /// price cannot be validated and liquidity must not be added.
     error JBUniswapV4LPSplitHook_TwapUnavailable(uint256 projectId, address terminalToken);
 
-    /// @notice Thrown when a self-call target (`burnFeeRemainder`, `executeAutomationFor`, `sendToTerminal`) is called
+    /// @notice Thrown when a self-call target (`executeAutomationFor`, `sendToTerminal`) is called
     /// by anyone other than this contract itself, so only the hook's own best-effort paths can reach them.
     error JBUniswapV4LPSplitHook_Unauthorized();
 
@@ -333,6 +342,20 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     /// @custom:param projectId The ID of the project to get the currently claimable fee-token balance of.
     mapping(uint256 projectId => uint256 claimableFeeTokens) public claimableFeeTokens;
 
+    /// @notice Project-token LP fee remainders held for burning while owed fee-project credit claims prevent an exact
+    /// ERC-20 burn through Core's credits-first `burnTokensOf`.
+    /// @dev Anyone can retry with `processHeldBurnRemainderOf` once those credit claims are cleared. Excluded from
+    /// spendable balances through `_totalHeldFeeCutsOf`.
+    /// @custom:param projectId The project whose LP fee tokens are held to burn.
+    /// @custom:param token The project's ERC-20 token held to burn.
+    mapping(uint256 projectId => mapping(address token => uint256 amount)) public heldBurnRemainderOf;
+
+    /// @notice Fee-project cuts the fee project could not take at the time, held here until a retry succeeds.
+    /// @dev Anyone can retry with `processHeldFeeCutOf`. Held cuts are excluded from every spendable balance.
+    /// @custom:param projectId The project whose LP fees the cut came from.
+    /// @custom:param token The token the cut is held in (the terminal token or the project token).
+    mapping(uint256 projectId => mapping(address token => uint256 amount)) public heldFeeCutOf;
+
     /// @notice The terminal token the project's one supported pool was deployed against.
     /// @dev Set once, after the pool deployment succeeds, so post-deployment inline automation can resolve the pool
     /// pairing without re-running the terminal-token auto-selection. Never cleared: `hasDeployedPool` marks a one-way
@@ -409,6 +432,11 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     /// @custom:param token The fee project's ERC-20 token address.
     mapping(address token => uint256 totalClaims) internal _totalOutstandingFeeTokenClaims;
 
+    /// @notice Token address => total held fee-project cuts and held burn remainders across all projects, excluded
+    /// from spendable balances.
+    /// @custom:param token The token the held amounts are denominated in.
+    mapping(address token => uint256 totalHeld) internal _totalHeldFeeCutsOf;
+
     //*********************************************************************//
     // ---------------------------- constructor -------------------------- //
     //*********************************************************************//
@@ -465,53 +493,6 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         _addLiquidity({projectId: projectId, terminalToken: terminalToken});
     }
 
-    /// @notice Burn `count` of this hook's project ERC-20 through the project's controller, lowering the project's
-    /// supply. Callable only via this contract's own best-effort `_routeCollectedFees` so its revert can be caught and
-    /// the remainder kept in the ask ledger instead.
-    /// @dev The hook burns its own tokens (`holder == msg.sender`), so the controller needs no permission grant. Core
-    /// burns a holder's credits BEFORE its ERC-20, so the hook first claims its own credits of this project into the
-    /// ERC-20 and adds them to the ask ledger (`_claimHookCreditsFor`, the same step a recycle runs); credits sent to
-    /// the hook from outside therefore cannot divert the burn. Fee-credit claims the hook owes (only when this project
-    /// is a fee project with claims from before it tokenized) stay credits, and the burn would consume them first, so
-    /// the burn is accepted only when exactly `count` ERC-20 left the hook and its credit balance is unchanged;
-    /// anything else reverts (undoing the claim) and is forgiven by the caller.
-    /// @dev This target is intentionally NOT `nonReentrant`: it is reached through an internal `this.` self-call while
-    /// the surrounding entry point still holds the reentrancy lock, so guarding it would self-revert. A genuine
-    /// reentrant call into any guarded entry point during the burn is still rejected by that outer lock, and the
-    /// `msg.sender == address(this)` gate blocks any direct external call.
-    /// @param projectId The ID of the project whose tokens to burn.
-    /// @param projectToken The project's ERC-20, whose hook balance must fall by exactly `count`.
-    /// @param count The number of project tokens to burn.
-    function burnFeeRemainder(uint256 projectId, address projectToken, uint256 count) external {
-        // Only the hook's own `_routeCollectedFees` self-call may burn its tokens.
-        if (msg.sender != address(this)) revert JBUniswapV4LPSplitHook_Unauthorized();
-
-        // A missing controller (no code) reverts the call, which the caller forgives like any other failure.
-        address controller = _controllerOf(projectId);
-
-        // Clear the hook's own credits out of the way of Core's credits-first burn.
-        accumulatedProjectTokens[projectId] += _claimHookCreditsFor({projectId: projectId, controller: controller});
-
-        // Snapshot both balances the burn may touch, so the check below can prove exactly what it took.
-        uint256 creditsBefore = IJBTokens(TOKENS).creditBalanceOf({holder: address(this), projectId: projectId});
-        uint256 balanceBefore = IERC20(projectToken).balanceOf(address(this));
-
-        // Burn the remainder from the hook's own holdings through the project's controller.
-        IJBController(controller).burnTokensOf({
-            holder: address(this), projectId: projectId, tokenCount: count, memo: ""
-        });
-
-        // A balance that rose instead of falling underflows and reverts, which is forgiven the same way.
-        if (
-            IJBTokens(TOKENS).creditBalanceOf({holder: address(this), projectId: projectId}) != creditsBefore
-                // The check is exact on purpose: any debit other than `count` must revert.
-                // forge-lint: disable-next-line(incorrect-strict-equality)
-                || balanceBefore - IERC20(projectToken).balanceOf(address(this)) != count
-        ) {
-            revert JBUniswapV4LPSplitHook_FeeBurnNotExact({projectId: projectId, count: count});
-        }
-    }
-
     /// @notice Claims accumulated fee proceeds for `projectId` and sends them to `beneficiary`.
     /// @dev Requires `SET_BUYBACK_POOL` permission from the project's owner.
     /// @dev ERC-20 fee tokens are claimed first, followed by any fee credits that were accrued while the fee project
@@ -539,11 +520,56 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         }
     }
 
+    /// @notice Retries burning a held project-token LP fee remainder once outstanding fee-credit claims clear.
+    /// @dev Permissionless. Reverts if the burn cannot remove exactly the held ERC-20 amount without touching credits.
+    /// @param projectId The project whose held LP fee remainder to burn.
+    /// @param projectToken The project's ERC-20 token held to burn.
+    function processHeldBurnRemainderOf(uint256 projectId, address projectToken) external nonReentrant {
+        uint256 remainder = heldBurnRemainderOf[projectId][projectToken];
+        if (remainder == 0) {
+            revert JBUniswapV4LPSplitHook_NoHeldBurnRemainder({projectId: projectId, token: projectToken});
+        }
+        delete heldBurnRemainderOf[projectId][projectToken];
+        _totalHeldFeeCutsOf[projectToken] -= remainder;
+
+        _burnFeeRemainder({projectId: projectId, projectToken: projectToken, count: remainder});
+
+        // Emitted under the nonReentrant lock after the exact burn succeeds.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ProcessHeldBurnRemainder({
+            projectId: projectId, token: projectToken, amount: remainder, caller: msg.sender
+        });
+    }
+
+    /// @notice Retries paying a held fee-project cut.
+    /// @dev Permissionless. Reverts if the fee project still cannot take it, so the cut stays held.
+    /// @param projectId The project whose LP fees the cut came from.
+    /// @param feeToken The token the cut is held in.
+    function processHeldFeeCutOf(uint256 projectId, address feeToken) external nonReentrant {
+        uint256 cut = heldFeeCutOf[projectId][feeToken];
+        if (cut == 0) revert JBUniswapV4LPSplitHook_NoHeldFeeCut({projectId: projectId, token: feeToken});
+        delete heldFeeCutOf[projectId][feeToken];
+        _totalHeldFeeCutsOf[feeToken] -= cut;
+
+        address feeTerminal = _primaryTerminalOf({projectId: feeProjectId, token: feeToken});
+        (bool paid, uint256 received) = feeTerminal == address(0)
+            ? (false, 0)
+            : _routeFeeCut({projectId: projectId, feeToken: feeToken, feeTerminal: feeTerminal, cut: cut});
+        if (!paid) {
+            revert JBUniswapV4LPSplitHook_HeldFeeCutStillFailing({projectId: projectId, token: feeToken, amount: cut});
+        }
+
+        emit ProcessHeldFeeCut({
+            projectId: projectId, token: feeToken, amount: cut, feeTokensMinted: received, caller: msg.sender
+        });
+    }
+
     /// @notice Collect accrued Uniswap LP trading fees from a project's ask and bid positions and route them to the
-    /// project. A best-effort fee-project cut is taken on EACH side; the remaining terminal-token portion is added to
-    /// the project's balance in its primary terminal and the remaining project-token portion is burned, both raising
-    /// the project's cash-out floor. A side whose add or burn fails is carried into its ledger instead (the bid or the
-    /// ask), becoming liquidity at the next recycle. The positions themselves are not moved. Callable by anyone.
+    /// project. A fee-project cut is taken on EACH side (held for permissionless retry if the fee project cannot take
+    /// it); the remaining terminal-token portion is added to the project's balance in its primary terminal (or carried
+    /// into the bid ledger when the project has no primary terminal for the token) and the remaining project-token
+    /// portion is burned, both raising the project's cash-out floor. The positions themselves are not moved. Callable
+    /// by anyone.
     /// @param projectId The ID of the project whose LP fees to collect.
     /// @param terminalToken The terminal token paired with the project token in the pool.
     // forge-lint: disable-next-line(mixed-case-function)
@@ -769,9 +795,8 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     }
 
     /// @notice Send `amount` of `token` to `terminal` for `projectId`: `pay` it (the fee-project cut, minting
-    /// fee-project tokens to this hook) or `addToBalanceOf` it (an LP-fee remainder returned to the project's own
-    /// treasury). Callable only via this contract's own best-effort self-calls so its revert (from the terminal or the
-    /// ERC-20 allowance-consumption check) can be caught and forgiven.
+    /// fee-project tokens to this hook) or `addToBalanceOf` it. Callable only via this contract's own self-calls so a
+    /// fee-cut revert (from the terminal or the ERC-20 allowance-consumption check) can be caught and held for retry.
     /// @dev This target is intentionally NOT `nonReentrant`: it is reached through an internal `this.` self-call while
     /// the surrounding entry point still holds the reentrancy lock, so guarding it would self-revert. A genuine
     /// reentrant call into any guarded entry point during the terminal call is still rejected by that outer lock, and
@@ -796,44 +821,10 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         // Only the hook's own fee-routing self-calls may send its balances to a terminal.
         if (msg.sender != address(this)) revert JBUniswapV4LPSplitHook_Unauthorized();
 
-        // Native ETH is forwarded as value; ERC-20 is pulled by the terminal via an exact-use approval that must be
-        // fully consumed (a leftover allowance is live spend authority and reverts — caught upstream as a forgive).
-        bool isNative = _isNativeToken(token);
-        uint256 value = isNative ? amount : 0;
-        uint256 balanceBefore = _getTerminalTokenBalance(token);
-        if (!isNative) IERC20(token).forceApprove({spender: terminal, value: amount});
-
-        if (shouldPay) {
-            // Self-call only, to the directory's primary terminal; the debit is measured on purpose.
-            // forge-lint: disable-start(arbitrary-send-eth,reentrancy-balance)
-            beneficiaryTokenCount = IJBMultiTerminal(terminal).pay{value: value}({
-                projectId: projectId,
-                token: token,
-                amount: amount,
-                beneficiary: address(this),
-                minReturnedTokens: 0,
-                memo: "LP Fee",
-                metadata: ""
+        return
+            _sendToTerminal({
+                terminal: terminal, projectId: projectId, token: token, amount: amount, shouldPay: shouldPay
             });
-            // forge-lint: disable-end(arbitrary-send-eth,reentrancy-balance)
-        } else {
-            // Self-call only, to the directory's primary terminal; the debit is measured on purpose.
-            // forge-lint: disable-start(arbitrary-send-eth,reentrancy-balance)
-            IJBMultiTerminal(terminal).addToBalanceOf{value: value}({
-                projectId: projectId, token: token, amount: amount, shouldReturnHeldFees: false, memo: "", metadata: ""
-            });
-            // forge-lint: disable-end(arbitrary-send-eth,reentrancy-balance)
-        }
-
-        // The terminal must have spent the whole exact-use approval, leaving no live spend authority.
-        if (!isNative) _requireTemporaryAllowanceConsumed({token: token, spender: terminal});
-
-        // A token that charges the sender on top of the transfer would debit more than `amount` and underback the
-        // other ledgers; revert so the caller's catch keeps the whole amount ledgered instead.
-        uint256 balanceAfter = _getTerminalTokenBalance(token);
-        if (balanceBefore > balanceAfter && balanceBefore - balanceAfter > amount) {
-            revert JBUniswapV4LPSplitHook_TransferNotExact({token: token, amount: amount});
-        }
     }
 
     //*********************************************************************//
@@ -1073,19 +1064,20 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         }
     }
 
-    /// @notice Take a best-effort protocol fee cut of `amount` (in `feeToken`) for `projectId` by paying it to the
-    /// configured fee project, and return the non-cut remainder. Symmetric across the terminal-token and project-token
-    /// sides. The cut is forgiven — the full `amount` is returned — when there is no cut to take, when the fee
-    /// project has no terminal accepting `feeToken`, or when the fee terminal's `pay` reverts; a forgiven cut never
-    /// blocks the surrounding fee collection.
+    /// @notice Take a protocol fee cut of `amount` (in `feeToken`) for `projectId` by paying it to the configured fee
+    /// project, and return the non-cut remainder. Symmetric across the terminal-token and project-token sides. The cut
+    /// is skipped when there is no cut to take or when the fee project has no terminal accepting `feeToken`; if the
+    /// fee terminal's `pay` reverts, the cut is held in `heldFeeCutOf` for permissionless retry via
+    /// `processHeldFeeCutOf` rather than forgiven back to the project.
     /// @dev Fee routing uses zero slippage (minReturnedTokens = 0) by design: slippage protection is the fee project's
     /// responsibility (via its own data hook / buyback hook), not this contract's. The reentrancy-safe reserve dance
     /// (pre-increment `_totalOutstandingFeeTokenClaims`/`_inflightFeeRoutingCount` before the external pay, reconcile
-    /// after) is preserved, and fully rolled back on the forgive (catch) path.
+    /// after) is handled in `_routeFeeCut`, and rolled back if the pay reverts.
     /// @param projectId The project whose LP fees are being cut.
     /// @param feeToken The token the fee is denominated in (the terminal token or the project token).
     /// @param amount The pre-cut fee amount to split.
-    /// @return remainder The portion of `amount` left after the cut (== `amount` when the cut is forgiven).
+    /// @return remainder The portion of `amount` left after the cut (== `amount` when no fee terminal exists or cut is
+    /// zero).
     function _attemptFeeProjectCut(
         uint256 projectId,
         address feeToken,
@@ -1098,8 +1090,7 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         uint256 cut = (amount * feePercent) / BPS;
         address feeTerminal = cut == 0 ? address(0) : _primaryTerminalOf({projectId: feeProjectId, token: feeToken});
 
-        // Forgive when there is nothing to cut or no fee terminal accepts `feeToken`: the whole amount is the
-        // remainder.
+        // Skip when there is nothing to cut or no fee terminal accepts `feeToken`: the whole amount is the remainder.
         if (feeTerminal == address(0)) {
             // Only a view directory read precedes it; every path runs under the nonReentrant lock.
             // forge-lint: disable-start(reentrancy-events)
@@ -1116,91 +1107,29 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
             return amount;
         }
 
-        // Look up the fee project's ERC-20 BEFORE the pay so the reserve can be pre-incremented, keeping any reentrant
-        // collection/accumulation from treating in-flight fee tokens as free balance.
-        address feeProjectToken = _tokenOf(feeProjectId);
-
-        // If this project already has unclaimed ERC-20 fee tokens, keep using that snapshotted token address; a
-        // fee-project token migration must not strand the earlier claim behind a new token contract.
-        address claimToken = claimableFeeTokenOf[projectId];
-        if (claimToken != address(0) && claimToken != feeProjectToken) {
-            revert JBUniswapV4LPSplitHook_UnclaimedFeeTokenChanged({
-                previousToken: claimToken, nextToken: feeProjectToken
-            });
+        (bool paid, uint256 received) =
+            _routeFeeCut({projectId: projectId, feeToken: feeToken, feeTerminal: feeTerminal, cut: cut});
+        if (!paid) {
+            // The fee project could not take the cut right now. Hold it for `processHeldFeeCutOf` instead of
+            // forgiving it: whether the pay succeeds can depend on the gas the caller chose, and a forgiven cut would
+            // be a fee anyone can waive.
+            heldFeeCutOf[projectId][feeToken] += cut;
+            _totalHeldFeeCutsOf[feeToken] += cut;
+            // Under the caller's nonReentrant lock.
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit HoldFeeCut({projectId: projectId, token: feeToken, amount: cut, caller: msg.sender});
         }
 
-        // Pre-increment with `cut` as a conservative estimate; reconciled to the actual received amount after the pay.
-        uint256 feeProjectTokenBalanceBefore = 0;
-        if (feeProjectToken != address(0)) {
-            feeProjectTokenBalanceBefore = IERC20(feeProjectToken).balanceOf(address(this));
-            _totalOutstandingFeeTokenClaims[feeProjectToken] += cut;
-            _inflightFeeRoutingCount[feeProjectToken] += 1;
-        }
+        // The project keeps everything but the cut, whether it was paid or held.
+        remainder = amount - cut;
 
-        // The fee-project tokens (or credits) the pay mints to this hook.
-        uint256 received = 0;
-        // Pay the cut best-effort. The pay (plus its ERC-20 approve + allowance-consumption check) runs inside an
-        // external self-call so a revert on ANY of them is caught here and forgiven rather than bubbling up and
-        // blocking the collection. The self-call target is unguarded (so the surrounding `nonReentrant` guard is not
-        // self-tripped) and restricted to `address(this)`.
-        // The reserve is pre-incremented before the pay and reconciled after, under the nonReentrant lock.
-        // forge-lint: disable-start(reentrancy-no-eth)
-        try this.sendToTerminal({
-            terminal: feeTerminal, projectId: feeProjectId, token: feeToken, amount: cut, shouldPay: true
-        }) returns (
-            uint256 payReturn
-        ) {
-            if (feeProjectToken != address(0)) {
-                // Prefer the observed balance delta over the terminal return value so fee-on-transfer or nonstandard
-                // token behavior cannot overstate what this hook actually received.
-                uint256 expectedBalanceWithoutFeeTokens = feeProjectTokenBalanceBefore;
-                // If the cut is paid in the fee-project ERC-20 itself, the pay first transfers `cut` out of this hook;
-                // subtract it from the baseline so the later balance delta does not hide freshly minted fee tokens.
-                if (feeToken == feeProjectToken) expectedBalanceWithoutFeeTokens -= cut;
-                uint256 feeProjectTokenBalanceAfter = IERC20(feeProjectToken).balanceOf(address(this));
-                received = feeProjectTokenBalanceAfter > expectedBalanceWithoutFeeTokens
-                    ? feeProjectTokenBalanceAfter - expectedBalanceWithoutFeeTokens
-                    : 0;
-                // Remove the conservative estimate and reserve the reconciled token amount for later claiming.
-                _totalOutstandingFeeTokenClaims[feeProjectToken] =
-                    _totalOutstandingFeeTokenClaims[feeProjectToken] - cut + received;
-                _inflightFeeRoutingCount[feeProjectToken] -= 1;
-            } else {
-                received = payReturn;
-            }
-
-            // Track fee proceeds for later claiming: ERC-20s via `claimableFeeTokens`, else fee-project credits.
-            if (received > 0) {
-                if (feeProjectToken != address(0)) {
-                    claimableFeeTokenOf[projectId] = feeProjectToken;
-                    claimableFeeTokens[projectId] += received;
-                } else {
-                    claimableFeeCredits[projectId] += received;
-                    _totalOutstandingFeeCreditClaims[feeProjectId] += received;
-                }
-            }
-
-            // The project keeps everything but the paid cut.
-            remainder = amount - cut;
-        } catch {
-            // Forgive the cut: fully roll back the pre-incremented reserve and return the whole amount as the
-            // remainder.
-            if (feeProjectToken != address(0)) {
-                _totalOutstandingFeeTokenClaims[feeProjectToken] -= cut;
-                _inflightFeeRoutingCount[feeProjectToken] -= 1;
-            }
-            cut = 0;
-            remainder = amount;
-        }
-        // forge-lint: disable-end(reentrancy-no-eth)
-
-        // Reports the reconciled cut; every path runs under the nonReentrant lock.
+        // Reports the reconciled cut; `feeAmount` is 0 when held so `ProcessHeldFeeCut` does not double-count it.
         // forge-lint: disable-start(reentrancy-events)
         emit LPFeesRouted({
             projectId: projectId,
             token: feeToken,
             totalAmount: amount,
-            feeAmount: cut,
+            feeAmount: paid ? cut : 0,
             remainingAmount: remainder,
             feeTokensMinted: received,
             caller: msg.sender
@@ -1270,6 +1199,47 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         _modifyLiquidities({unlockData: abi.encode(burnActions, burnParams), value: 0});
     }
 
+    /// @notice Burn `count` of this hook's project ERC-20 through the project's controller, lowering the project's
+    /// supply. Reverts if the burn does not remove exactly `count` ERC-20 tokens or touches project credits.
+    /// @dev The hook burns its own tokens (`holder == address(this)`), so the controller needs no permission grant.
+    /// Core burns a holder's credits BEFORE its ERC-20, so the hook first claims its own credits of this project into
+    /// the ERC-20 and adds them to the ask ledger (`_claimHookCreditsFor`, the same step a recycle runs); credits sent
+    /// to the hook from outside therefore cannot divert the burn. Fee-credit claims the hook owes (only when this
+    /// project is a fee project with claims from before it tokenized) stay credits, and the burn would consume them
+    /// first, so the burn is accepted only when exactly `count` ERC-20 left the hook and its credit balance is
+    /// unchanged.
+    /// @param projectId The ID of the project whose tokens to burn.
+    /// @param projectToken The project's ERC-20, whose hook balance must fall by exactly `count`.
+    /// @param count The number of project tokens to burn.
+    function _burnFeeRemainder(uint256 projectId, address projectToken, uint256 count) internal {
+        // Resolve the project's controller; a missing controller reverts the external call below.
+        address controller = _controllerOf(projectId);
+
+        // Clear the hook's own credits out of the way of Core's credits-first burn.
+        accumulatedProjectTokens[projectId] += _claimHookCreditsFor({projectId: projectId, controller: controller});
+
+        // Snapshot both balances the burn may touch, so the check below can prove exactly what it took.
+        uint256 creditsBefore = IJBTokens(TOKENS).creditBalanceOf({holder: address(this), projectId: projectId});
+        uint256 balanceBefore = IERC20(projectToken).balanceOf(address(this));
+
+        // Burn the remainder from the hook's own holdings through the project's controller.
+        // Runs under the caller's nonReentrant lock.
+        // forge-lint: disable-start(reentrancy-no-eth)
+        IJBController(controller)
+            .burnTokensOf({holder: address(this), projectId: projectId, tokenCount: count, memo: ""});
+        // forge-lint: disable-end(reentrancy-no-eth)
+
+        // A balance that rose instead of falling underflows and reverts.
+        if (
+            IJBTokens(TOKENS).creditBalanceOf({holder: address(this), projectId: projectId}) != creditsBefore
+                // The check is exact on purpose: any debit other than `count` must revert.
+                // forge-lint: disable-next-line(incorrect-strict-equality)
+                || balanceBefore - IERC20(projectToken).balanceOf(address(this)) != count
+        ) {
+            revert JBUniswapV4LPSplitHook_FeeBurnNotExact({projectId: projectId, count: count});
+        }
+    }
+
     /// @notice Carry leftover tokens after an LP add forward. Project-token leftovers return to the accumulation ledger
     /// and terminal-token leftovers return to the terminal ledger, both becoming this project's liquidity on the next
     /// mint.
@@ -1334,7 +1304,8 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         // pending credits instead of unwinding an ERC-20 fee-token claim that already succeeded earlier in the frame.
         // `claimFeeTokensFor` holds the lock; the catch only restores the cleared claim.
         // forge-lint: disable-start(reentrancy-no-eth,reentrancy-events)
-        try IJBController(_controllerOf(feeProjectId)).transferCreditsFrom({
+        try IJBController(_controllerOf(feeProjectId))
+            .transferCreditsFrom({
             holder: address(this), projectId: feeProjectId, recipient: beneficiary, creditCount: creditAmount
         }) {
             // Keep the reserve through the external call so reentrant deploy/add cannot spend the pending credits.
@@ -1408,7 +1379,8 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         uint256 balanceBefore = projectToken.balanceOf(address(this));
         // The hook claims its own credits under the lock; the ledger takes the measured delta.
         // forge-lint: disable-start(reentrancy-no-eth)
-        IJBController(controller).claimTokensFor({
+        IJBController(controller)
+            .claimTokensFor({
             holder: address(this), projectId: projectId, tokenCount: creditCount, beneficiary: address(this)
         });
         // forge-lint: disable-end(reentrancy-no-eth)
@@ -1434,8 +1406,9 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
 
     /// @notice Collect one position's accrued Uniswap LP trading fees, then route them.
     /// @dev Fees are measured as the balance delta across the collection, then handed to `_routeCollectedFees`: a
-    /// best-effort fee-project cut on each side, then the terminal-token remainder to the project's balance and the
-    /// project-token remainder burned (each falling back to its ledger on failure).
+    /// fee-project cut on each side (held for retry if the fee project cannot take it), then the terminal-token
+    /// remainder added to the project's balance (or kept in the bid ledger if the project has no primary terminal) and
+    /// the project-token remainder burned.
     /// @param projectId The ID of the Juicebox project whose LP fees to collect.
     /// @param projectToken The project's ERC-20 token address.
     /// @param terminalToken The terminal token (e.g. ETH or USDC) paired with the project token.
@@ -1470,8 +1443,8 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         uint256 feeAmount0 = _currencyBalance(key.currency0) - bal0Before;
         uint256 feeAmount1 = _currencyBalance(key.currency1) - bal1Before;
 
-        // Route both sides: a fee-project cut on each, then the project-token remainder burned and the terminal-token
-        // remainder added to the project's balance, each kept in its ledger when its route fails.
+        // Route both sides: a fee-project cut on each, then burn the project-token remainder and add the
+        // terminal-token remainder to the project's balance.
         _routeCollectedFees({
             projectId: projectId,
             projectToken: projectToken,
@@ -1914,9 +1887,9 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     }
 
     /// @notice Burn the project's ask and bid, then re-mint both single-sided around the live spot from everything the
-    /// hook holds for the project: every project token (new reserved tokens, recovered principal, claimed credits, fee
-    /// remainders whose burn failed) goes into the ask and every terminal token into the bid. This is the single
-    /// lifecycle primitive behind deploy and add.
+    /// hook holds for the project: every project token (new reserved tokens, recovered principal, claimed credits)
+    /// goes into the ask and every terminal token into the bid. This is the single lifecycle primitive behind deploy
+    /// and add.
     /// @dev The steps, in order:
     ///
     /// 1. Retire both live positions: route their fees, burn them, and credit the recovered principal to the ledgers.
@@ -2121,16 +2094,15 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         accumulatedTerminalTokens[projectId][terminalToken] += _getTerminalTokenBalance(terminalToken) - termBalBefore;
     }
 
-    /// @notice Split collected LP fees into their terminal-token and project-token sides, take a best-effort
-    /// fee-project cut on EACH side, and route every non-cut token to the originating project so it raises the
-    /// project's cash-out floor: the terminal-token remainder is added to the project's balance in its primary terminal
-    /// for that token (more surplus), and the project-token remainder is burned (less supply).
-    /// @dev Neither route may block the collection. Each runs behind a self-call (`sendToTerminal`,
-    /// `burnFeeRemainder`) whose revert is caught, and a forgiven side is carried into its ledger instead:
-    /// `accumulatedTerminalTokens` (the bid) or `accumulatedProjectTokens` (the ask). The remainder is in no ledger
-    /// while the external call runs, and every entry point that could spend hook balances holds the reentrancy lock,
-    /// so a reentrant call can neither spend it nor double-count it. On success it has left the hook; on failure the
-    /// self-call's revert undoes any approval and transfer, so the ledger credit matches tokens the hook still holds.
+    /// @notice Split collected LP fees into their terminal-token and project-token sides, take a fee-project cut on
+    /// EACH side (holding the cut for permissionless retry if the fee project cannot take it), and route every non-cut
+    /// token to the originating project so it raises the project's cash-out floor: the terminal-token remainder is
+    /// added to the project's balance in its primary terminal for that token (more surplus), and the project-token
+    /// remainder is burned (less supply).
+    /// @dev Both remainder routes fail closed: a reverting burn or `addToBalanceOf` propagates instead of diverting
+    /// fees into the LP ledgers, so a caller cannot pick gas to redirect treasury/burn fees into pool liquidity. Only
+    /// the deterministic case where the project has no primary terminal for `terminalToken` carries the terminal-token
+    /// remainder into `accumulatedTerminalTokens`.
     /// @param projectId The ID of the project whose fees are being routed.
     /// @param projectToken The project's ERC-20.
     /// @param terminalToken The terminal token paired in the pool.
@@ -2157,41 +2129,202 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         uint256 projectFee = terminalIsToken0 ? amount1 : amount0;
 
         // Project-token side: take the fee-project cut, then burn the remainder. Fewer tokens against the same surplus
-        // raises every remaining token's cash-out value. A burn that fails is forgiven: the remainder joins the ask.
+        // raises every remaining token's cash-out value. If owed fee-credit claims exist for this project on the hook,
+        // hold the remainder for `processHeldBurnRemainderOf` because Core's credits-first `burnTokensOf` would burn
+        // those credits first. Otherwise fail closed if the burn reverts.
         if (projectFee > 0) {
             uint256 remainder =
                 _attemptFeeProjectCut({projectId: projectId, feeToken: projectToken, amount: projectFee});
             if (remainder > 0) {
-                // Self-call under the caller's lock; the catch only re-ledgers the unburned remainder.
-                // forge-lint: disable-next-line(reentrancy-no-eth)
-                try this.burnFeeRemainder({projectId: projectId, projectToken: projectToken, count: remainder}) {}
-                catch {
-                    accumulatedProjectTokens[projectId] += remainder;
+                if (_totalOutstandingFeeCreditClaims[projectId] != 0) {
+                    heldBurnRemainderOf[projectId][projectToken] += remainder;
+                    _totalHeldFeeCutsOf[projectToken] += remainder;
+                    // Under the caller's nonReentrant lock.
+                    // forge-lint: disable-next-line(reentrancy-events)
+                    emit HoldBurnRemainder({
+                        projectId: projectId, token: projectToken, amount: remainder, caller: msg.sender
+                    });
+                } else {
+                    _burnFeeRemainder({projectId: projectId, projectToken: projectToken, count: remainder});
                 }
             }
         }
 
         // Terminal-token side: take the fee-project cut, then add the remainder to the project's balance in its
-        // primary terminal for the token. More surplus against the same supply raises the cash-out value. A missing
-        // terminal or a failed add is forgiven: the remainder joins the bid.
+        // primary terminal for the token. More surplus against the same supply raises the cash-out value. If the
+        // project deterministically has no primary terminal for `terminalToken`, carry the remainder into the bid
+        // ledger; if a terminal is configured, fail closed on revert.
         if (terminalFee > 0) {
             uint256 remainder =
                 _attemptFeeProjectCut({projectId: projectId, feeToken: terminalToken, amount: terminalFee});
             if (remainder > 0) {
-                // Self-call under the caller's lock; the catch only re-ledgers the unsent remainder.
-                // forge-lint: disable-start(reentrancy-no-eth)
-                try this.sendToTerminal({
-                    terminal: _primaryTerminalOf({projectId: projectId, token: terminalToken}),
-                    projectId: projectId,
-                    token: terminalToken,
-                    amount: remainder,
-                    shouldPay: false
-                }) {}
-                catch {
+                address terminal = _primaryTerminalOf({projectId: projectId, token: terminalToken});
+                if (terminal == address(0)) {
                     accumulatedTerminalTokens[projectId][terminalToken] += remainder;
+                } else {
+                    _sendToTerminal({
+                        terminal: terminal,
+                        projectId: projectId,
+                        token: terminalToken,
+                        amount: remainder,
+                        shouldPay: false
+                    });
                 }
-                // forge-lint: disable-end(reentrancy-no-eth)
             }
+        }
+    }
+
+    /// @notice Pays a fee-project cut and books what the fee project minted back for later claiming.
+    /// @dev Enforces the unclaimed fee-token migration guard before paying so neither live fee routing nor
+    /// `processHeldFeeCutOf` can overwrite an earlier unclaimed fee-token address. The reentrancy-safe reserve dance
+    /// (pre-increment `_totalOutstandingFeeTokenClaims` and `_inflightFeeRoutingCount` before the external pay,
+    /// reconcile after) is preserved and fully rolled back when the pay reverts.
+    /// @param projectId The project whose LP fees are being cut.
+    /// @param feeToken The token the cut is denominated in.
+    /// @param feeTerminal The fee project's terminal for `feeToken`.
+    /// @param cut The amount to pay.
+    /// @return paid Whether the fee project took the cut.
+    /// @return received The fee-project tokens (or credits) the pay minted to this hook.
+    function _routeFeeCut(
+        uint256 projectId,
+        address feeToken,
+        address feeTerminal,
+        uint256 cut
+    )
+        internal
+        returns (bool paid, uint256 received)
+    {
+        // Look up the fee project's ERC-20 BEFORE the pay so the token-migration guard runs and the reserve can be
+        // pre-incremented, keeping any reentrant collection/accumulation from treating in-flight fee tokens as free.
+        address feeProjectToken = _tokenOf(feeProjectId);
+
+        // If this project already has unclaimed ERC-20 fee tokens, keep using that snapshotted token address; a
+        // fee-project token migration must not strand the earlier claim behind a new token contract.
+        address claimToken = claimableFeeTokenOf[projectId];
+        if (claimToken != address(0) && claimToken != feeProjectToken) {
+            revert JBUniswapV4LPSplitHook_UnclaimedFeeTokenChanged({
+                previousToken: claimToken, nextToken: feeProjectToken
+            });
+        }
+
+        // Pre-increment with `cut` as a conservative estimate; reconciled to the actual received amount after the pay.
+        uint256 feeProjectTokenBalanceBefore = 0;
+        if (feeProjectToken != address(0)) {
+            feeProjectTokenBalanceBefore = IERC20(feeProjectToken).balanceOf(address(this));
+            _totalOutstandingFeeTokenClaims[feeProjectToken] += cut;
+            _inflightFeeRoutingCount[feeProjectToken] += 1;
+        }
+
+        // Pay the cut behind a self-call rollback boundary so a revert (including from the ERC-20 allowance check)
+        // rolls back cleanly and lets the caller hold the cut in `heldFeeCutOf` (or revert on retry). The self-call
+        // target is unguarded (so the surrounding `nonReentrant` guard is not self-tripped) and restricted to
+        // `address(this)`.
+        // The reserve is pre-incremented before the pay and reconciled after, under the nonReentrant lock.
+        // forge-lint: disable-start(reentrancy-no-eth)
+        try this.sendToTerminal({
+            terminal: feeTerminal, projectId: feeProjectId, token: feeToken, amount: cut, shouldPay: true
+        }) returns (
+            uint256 payReturn
+        ) {
+            if (feeProjectToken != address(0)) {
+                // Prefer the observed balance delta over the terminal return value so fee-on-transfer or nonstandard
+                // token behavior cannot overstate what this hook actually received.
+                uint256 expectedBalanceWithoutFeeTokens = feeProjectTokenBalanceBefore;
+                // If the cut is paid in the fee-project ERC-20 itself, the pay first transfers `cut` out of this hook;
+                // subtract it from the baseline so the later balance delta does not hide freshly minted fee tokens.
+                if (feeToken == feeProjectToken) expectedBalanceWithoutFeeTokens -= cut;
+                uint256 feeProjectTokenBalanceAfter = IERC20(feeProjectToken).balanceOf(address(this));
+                received = feeProjectTokenBalanceAfter > expectedBalanceWithoutFeeTokens
+                    ? feeProjectTokenBalanceAfter - expectedBalanceWithoutFeeTokens
+                    : 0;
+                // Remove the conservative estimate and reserve the reconciled token amount for later claiming.
+                _totalOutstandingFeeTokenClaims[feeProjectToken] =
+                    _totalOutstandingFeeTokenClaims[feeProjectToken] - cut + received;
+                _inflightFeeRoutingCount[feeProjectToken] -= 1;
+            } else {
+                received = payReturn;
+            }
+
+            // Track fee proceeds for later claiming: ERC-20s via `claimableFeeTokens`, else fee-project credits.
+            if (received > 0) {
+                if (feeProjectToken != address(0)) {
+                    claimableFeeTokenOf[projectId] = feeProjectToken;
+                    claimableFeeTokens[projectId] += received;
+                } else {
+                    claimableFeeCredits[projectId] += received;
+                    _totalOutstandingFeeCreditClaims[feeProjectId] += received;
+                }
+            }
+
+            paid = true;
+        } catch {
+            // Fully roll back the pre-incremented reserve.
+            if (feeProjectToken != address(0)) {
+                _totalOutstandingFeeTokenClaims[feeProjectToken] -= cut;
+                _inflightFeeRoutingCount[feeProjectToken] -= 1;
+            }
+        }
+        // forge-lint: disable-end(reentrancy-no-eth)
+    }
+
+    /// @notice Send `amount` of `token` to `terminal` for `projectId`, either via `pay` (minting tokens to this hook)
+    /// or `addToBalanceOf`.
+    /// @dev Native ETH is forwarded as call value; ERC-20 is pulled via an exact-use approval that must be fully
+    /// consumed. Reverts if the debit exceeds `amount` so a fee-on-transfer token cannot underback other ledgers.
+    /// @param terminal The terminal to send to.
+    /// @param projectId The project to pay or add to the balance of.
+    /// @param token The token to send (native sentinel or ERC-20).
+    /// @param amount The amount to send.
+    /// @param shouldPay Whether to `pay` rather than `addToBalanceOf`.
+    /// @return beneficiaryTokenCount The token/credit count the terminal reports minting to this hook (0 when adding to
+    /// balance).
+    function _sendToTerminal(
+        address terminal,
+        uint256 projectId,
+        address token,
+        uint256 amount,
+        bool shouldPay
+    )
+        internal
+        returns (uint256 beneficiaryTokenCount)
+    {
+        // Native ETH is forwarded as value; ERC-20 is pulled by the terminal via an exact-use approval that must be
+        // fully consumed (a leftover allowance is live spend authority and reverts).
+        bool isNative = _isNativeToken(token);
+        uint256 value = isNative ? amount : 0;
+        uint256 balanceBefore = _getTerminalTokenBalance(token);
+        if (!isNative) IERC20(token).forceApprove({spender: terminal, value: amount});
+
+        if (shouldPay) {
+            // To the directory's primary terminal under the lock; the debit is measured on purpose.
+            // forge-lint: disable-start(arbitrary-send-eth,reentrancy-balance)
+            beneficiaryTokenCount = IJBMultiTerminal(terminal).pay{value: value}({
+                projectId: projectId,
+                token: token,
+                amount: amount,
+                beneficiary: address(this),
+                minReturnedTokens: 0,
+                memo: "LP Fee",
+                metadata: ""
+            });
+            // forge-lint: disable-end(arbitrary-send-eth,reentrancy-balance)
+        } else {
+            // To the directory's primary terminal under the lock; the debit is measured on purpose.
+            // forge-lint: disable-start(arbitrary-send-eth,reentrancy-balance)
+            IJBMultiTerminal(terminal).addToBalanceOf{value: value}({
+                projectId: projectId, token: token, amount: amount, shouldReturnHeldFees: false, memo: "", metadata: ""
+            });
+            // forge-lint: disable-end(arbitrary-send-eth,reentrancy-balance)
+        }
+
+        // The terminal must have spent the whole exact-use approval, leaving no live spend authority.
+        if (!isNative) _requireTemporaryAllowanceConsumed({token: token, spender: terminal});
+
+        // A token that charges the sender on top of the transfer would debit more than `amount` and underback the
+        // other ledgers: revert.
+        uint256 balanceAfter = _getTerminalTokenBalance(token);
+        if (balanceBefore > balanceAfter && balanceBefore - balanceAfter > amount) {
+            revert JBUniswapV4LPSplitHook_TransferNotExact({token: token, amount: amount});
         }
     }
 
@@ -2429,7 +2562,8 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         // reflected in `_totalOutstandingFeeTokenClaims`. Treat the whole balance as unavailable until routing
         // finishes.
         if (_inflightFeeRoutingCount[token] != 0) return IERC20(token).balanceOf(address(this));
-        // Otherwise only the already-recorded outstanding claims are off-limits; the rest of the balance is free.
-        return _totalOutstandingFeeTokenClaims[token];
+        // Otherwise the already-recorded outstanding claims and the held fee-project cuts are off-limits; the rest of
+        // the balance is free.
+        return _totalOutstandingFeeTokenClaims[token] + _totalHeldFeeCutsOf[token];
     }
 }
