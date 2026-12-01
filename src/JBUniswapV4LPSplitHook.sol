@@ -110,6 +110,9 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     /// @notice Thrown when the hook's held balance of a token is less than the amount an operation requires.
     error JBUniswapV4LPSplitHook_InsufficientBalance(uint256 available, uint256 required);
 
+    /// @notice Thrown when there is no held project-token burn remainder to retry.
+    error JBUniswapV4LPSplitHook_NoHeldBurnRemainder(uint256 projectId, address token);
+
     /// @notice Thrown when there is no held fee-project cut to retry.
     error JBUniswapV4LPSplitHook_NoHeldFeeCut(uint256 projectId, address token);
 
@@ -339,6 +342,14 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     /// @custom:param projectId The ID of the project to get the currently claimable fee-token balance of.
     mapping(uint256 projectId => uint256 claimableFeeTokens) public claimableFeeTokens;
 
+    /// @notice Project-token LP fee remainders held for burning while owed fee-project credit claims prevent an exact
+    /// ERC-20 burn through Core's credits-first `burnTokensOf`.
+    /// @dev Anyone can retry with `processHeldBurnRemainderOf` once those credit claims are cleared. Excluded from
+    /// spendable balances through `_totalHeldFeeCutsOf`.
+    /// @custom:param projectId The project whose LP fee tokens are held to burn.
+    /// @custom:param token The project's ERC-20 token held to burn.
+    mapping(uint256 projectId => mapping(address token => uint256 amount)) public heldBurnRemainderOf;
+
     /// @notice Fee-project cuts the fee project could not take at the time, held here until a retry succeeds.
     /// @dev Anyone can retry with `processHeldFeeCutOf`. Held cuts are excluded from every spendable balance.
     /// @custom:param projectId The project whose LP fees the cut came from.
@@ -421,8 +432,9 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
     /// @custom:param token The fee project's ERC-20 token address.
     mapping(address token => uint256 totalClaims) internal _totalOutstandingFeeTokenClaims;
 
-    /// @notice Token address => total fee-project cuts held across all projects, excluded from spendable balances.
-    /// @custom:param token The token the cuts are held in.
+    /// @notice Token address => total held fee-project cuts and held burn remainders across all projects, excluded
+    /// from spendable balances.
+    /// @custom:param token The token the held amounts are denominated in.
     mapping(address token => uint256 totalHeld) internal _totalHeldFeeCutsOf;
 
     //*********************************************************************//
@@ -506,6 +518,27 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         if (creditAmount > 0) {
             _claimFeeCredits({projectId: projectId, beneficiary: beneficiary, creditAmount: creditAmount});
         }
+    }
+
+    /// @notice Retries burning a held project-token LP fee remainder once outstanding fee-credit claims clear.
+    /// @dev Permissionless. Reverts if the burn cannot remove exactly the held ERC-20 amount without touching credits.
+    /// @param projectId The project whose held LP fee remainder to burn.
+    /// @param projectToken The project's ERC-20 token held to burn.
+    function processHeldBurnRemainderOf(uint256 projectId, address projectToken) external nonReentrant {
+        uint256 remainder = heldBurnRemainderOf[projectId][projectToken];
+        if (remainder == 0) {
+            revert JBUniswapV4LPSplitHook_NoHeldBurnRemainder({projectId: projectId, token: projectToken});
+        }
+        delete heldBurnRemainderOf[projectId][projectToken];
+        _totalHeldFeeCutsOf[projectToken] -= remainder;
+
+        _burnFeeRemainder({projectId: projectId, projectToken: projectToken, count: remainder});
+
+        // Emitted under the nonReentrant lock after the exact burn succeeds.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ProcessHeldBurnRemainder({
+            projectId: projectId, token: projectToken, amount: remainder, caller: msg.sender
+        });
     }
 
     /// @notice Retries paying a held fee-project cut.
@@ -788,9 +821,10 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         // Only the hook's own fee-routing self-calls may send its balances to a terminal.
         if (msg.sender != address(this)) revert JBUniswapV4LPSplitHook_Unauthorized();
 
-        return _sendToTerminal({
-            terminal: terminal, projectId: projectId, token: token, amount: amount, shouldPay: shouldPay
-        });
+        return
+            _sendToTerminal({
+                terminal: terminal, projectId: projectId, token: token, amount: amount, shouldPay: shouldPay
+            });
     }
 
     //*********************************************************************//
@@ -2095,12 +2129,24 @@ contract JBUniswapV4LPSplitHook is IJBUniswapV4LPSplitHook, IJBSplitHook, JBPerm
         uint256 projectFee = terminalIsToken0 ? amount1 : amount0;
 
         // Project-token side: take the fee-project cut, then burn the remainder. Fewer tokens against the same surplus
-        // raises every remaining token's cash-out value. Fails closed if the burn reverts.
+        // raises every remaining token's cash-out value. If owed fee-credit claims exist for this project on the hook,
+        // hold the remainder for `processHeldBurnRemainderOf` because Core's credits-first `burnTokensOf` would burn
+        // those credits first. Otherwise fail closed if the burn reverts.
         if (projectFee > 0) {
             uint256 remainder =
                 _attemptFeeProjectCut({projectId: projectId, feeToken: projectToken, amount: projectFee});
             if (remainder > 0) {
-                _burnFeeRemainder({projectId: projectId, projectToken: projectToken, count: remainder});
+                if (_totalOutstandingFeeCreditClaims[projectId] != 0) {
+                    heldBurnRemainderOf[projectId][projectToken] += remainder;
+                    _totalHeldFeeCutsOf[projectToken] += remainder;
+                    // Under the caller's nonReentrant lock.
+                    // forge-lint: disable-next-line(reentrancy-events)
+                    emit HoldBurnRemainder({
+                        projectId: projectId, token: projectToken, amount: remainder, caller: msg.sender
+                    });
+                } else {
+                    _burnFeeRemainder({projectId: projectId, projectToken: projectToken, count: remainder});
+                }
             }
         }
 

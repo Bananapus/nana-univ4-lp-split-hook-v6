@@ -18,12 +18,26 @@ interface IJBUniswapV4LPSplitHook {
     /// @param caller The address that claimed the tokens.
     event FeeTokensClaimed(uint256 indexed projectId, address indexed beneficiary, uint256 amount, address caller);
 
+    /// @notice Emitted when a project-token LP fee remainder is held for burning until owed fee-credit claims clear.
+    /// @param projectId The project whose LP fee remainder was held.
+    /// @param token The project's ERC-20 token held to burn.
+    /// @param amount The amount held.
+    /// @param caller The address that routed the LP fees.
+    event HoldBurnRemainder(uint256 indexed projectId, address indexed token, uint256 amount, address caller);
+
     /// @notice Emitted when a fee-project cut the fee project could not take is held for a later retry.
     /// @param projectId The project whose LP fees the cut came from.
     /// @param token The token the cut is held in.
     /// @param amount The amount held.
     /// @param caller The address that routed the LP fees.
     event HoldFeeCut(uint256 indexed projectId, address indexed token, uint256 amount, address caller);
+
+    /// @notice Emitted when a held project-token LP fee remainder is retried and burned.
+    /// @param projectId The project whose LP fee remainder was burned.
+    /// @param token The project's ERC-20 token that was burned.
+    /// @param amount The amount burned.
+    /// @param caller The address that retried the burn.
+    event ProcessHeldBurnRemainder(uint256 indexed projectId, address indexed token, uint256 amount, address caller);
 
     /// @notice Emitted when a held fee-project cut is retried and paid.
     /// @param projectId The project whose LP fees the cut came from.
@@ -133,11 +147,22 @@ interface IJBUniswapV4LPSplitHook {
     // forge-lint: disable-next-line(mixed-case-function)
     function collectAndRouteLPFees(uint256 projectId, address terminalToken) external;
 
+    /// @notice A project-token LP fee remainder held for burning while owed fee-credit claims remain on the hook.
+    /// @param projectId The project whose LP fee remainder is held.
+    /// @param token The project's ERC-20 token held to burn.
+    /// @return amount The amount held.
+    function heldBurnRemainderOf(uint256 projectId, address token) external view returns (uint256 amount);
+
     /// @notice A fee-project cut held because the fee project could not take it at the time.
     /// @param projectId The project whose LP fees the cut came from.
     /// @param token The token the cut is held in.
     /// @return amount The amount held.
     function heldFeeCutOf(uint256 projectId, address token) external view returns (uint256 amount);
+
+    /// @notice Retries burning a held project-token LP fee remainder once outstanding fee-credit claims clear.
+    /// @param projectId The project whose held LP fee remainder to burn.
+    /// @param projectToken The project's ERC-20 token held to burn.
+    function processHeldBurnRemainderOf(uint256 projectId, address projectToken) external;
 
     /// @notice Retries paying a held fee-project cut. Reverts if the fee project still cannot take it.
     /// @param projectId The project whose LP fees the cut came from.
