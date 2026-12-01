@@ -57,7 +57,7 @@ interface IJBUniswapV4LPSplitHook {
     /// @param projectId The Juicebox project ID.
     /// @param token The token that was routed (the project token or the terminal token).
     /// @param totalAmount The total amount of fees collected.
-    /// @param feeAmount The amount sent to the fee project.
+    /// @param feeAmount The amount sent to the fee project (zero when held for retry).
     /// @param remainingAmount The amount sent to the original project.
     /// @param feeTokensMinted The number of fee project tokens minted.
     /// @param caller The address that routed the LP fees.
